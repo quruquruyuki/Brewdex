@@ -112,6 +112,17 @@ const MENU_PROMPT = `これは居酒屋・レストランなどのお酒のメ�
 載っているワイン・日本酒・焼酎・ビールを、書かれている順にすべて save_menu に記録してください。
 読めない項目は null にし、推測で埋めないでください。`;
 
+// ログインした ALLOWED_EMAIL の本人だけが使える（ほかのアプリと同じ。2026-12-24 追加）
+async function isAllowedUser(req: Request) {
+  const token = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
+  if (!token) return false;
+  const r = await fetch(`${Deno.env.get("SUPABASE_URL")}/auth/v1/user`, { headers: { Authorization: `Bearer ${token}`, apikey: Deno.env.get("SUPABASE_ANON_KEY") ?? "" } });
+  if (!r.ok) return false;
+  const u = await r.json();
+  const allowed = (Deno.env.get("ALLOWED_EMAIL") ?? "").toLowerCase().split(",").map((x) => x.trim()).filter(Boolean);
+  return !!u.email && allowed.includes(String(u.email).toLowerCase());
+}
+
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { ...CORS, "Content-Type": "application/json" } });
 }
@@ -153,6 +164,7 @@ const good = (mode: string, r: any) =>
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   if (req.method !== "POST") return json({ error: "POSTのみ" }, 405);
+  if (!(await isAllowedUser(req))) return json({ error: "ログインし直してください" }, 401);
 
   const apiKey = Deno.env.get("ANTHROPIC_API_KEY");
   if (!apiKey) return json({ error: "ANTHROPIC_API_KEY が未設定です" }, 500);
