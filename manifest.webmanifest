@@ -1,6 +1,6 @@
 {
-  "name": "酒ログ",
-  "short_name": "酒ログ",
+  "name": "Brewdex",
+  "short_name": "Brewdex",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
