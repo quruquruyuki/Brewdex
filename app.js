@@ -411,7 +411,7 @@ async function readMenu() {
     const image = await blobToBase64(await picAiBlob(menu));
     const { data, error } = await sb.functions.invoke("read-label", { body: { mode: "menu", images: [image], mediaType: "image/jpeg" } });
     if (error) {
-      let msg = "メニューを読み取れませんでした。";
+      let msg = error.name === "FunctionsFetchError" ? "通信に失敗しました。電波のよい場所で「もう一度読み取る」を押してください。" : "メニューを読み取れませんでした。";
       try { const j = await error.context.json(); if (j.error) msg = j.error + "。"; } catch {}
       throw new Error(msg);
     }

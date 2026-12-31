@@ -110,9 +110,26 @@ const LABEL_PROMPT = `写真のお酒のラベルを読んで、save_label に�
 
 const MENU_PROMPT = `これは居酒屋・レストランなどのお酒のメニューの写真です。
 載っているワイン・日本酒・焼酎・ビールを、書かれている順にすべて save_menu に記録してください。
-読めない項目は null にし、推測で埋めないでください。`;
+- 飲み放題メニューや、写真の端で一部しか写っていないメニューでも、読める銘柄はすべて入れます（その場合 found は true）。
+- 銘柄名の上の小さなふりがなは銘柄名に含めません（「金陵（きんりょう）」のように読みを括弧で添えるのはよい）。
+- 「（香川県 特本醸造超辛口）」のような括弧書きは、産地は region、特定名称は sake_grade（「特本醸造」は特別本醸造）、残り（超辛口など）は note に分けます。
+- 焼酎の「〔芋〕」などの原料表記は note に入れます。
+- 飲み放題のコース料金は、銘柄ごとの値段ではないので price は null にします。
+- 読めない項目は null にし、推測で埋めないでください。`;
 
 // ログインした ALLOWED_EMAIL の本人だけが使える（ほかのアプリと同じ。2026-12-24 追加）
+// 失敗したときの中身を bw_logs に残す（あとで原因を調べるため）
+async function writeLog(row: Record<string, unknown>) {
+  try {
+    const key = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+    await fetch(`${Deno.env.get("SUPABASE_URL")}/rest/v1/bw_logs`, {
+      method: "POST",
+      headers: { apikey: key, Authorization: `Bearer ${key}`, "Content-Type": "application/json", Prefer: "return=minimal" },
+      body: JSON.stringify(row),
+    });
+  } catch (e) { console.error("bw_logs", e); }
+}
+
 async function isAllowedUser(req: Request) {
   const token = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
   if (!token) return false;
@@ -135,7 +152,7 @@ async function ask(apiKey: string, model: string, images: string[], mediaType: s
     headers: { "x-api-key": apiKey, "anthropic-version": "2023-06-01", "content-type": "application/json" },
     body: JSON.stringify({
       model,
-      max_tokens: mode === "menu" ? 3000 : 1000,
+      max_tokens: mode === "menu" ? 8000 : 1500,
       tools: [tool],
       tool_choice: { type: "tool", name: tool.name },
       messages: [{
@@ -148,13 +165,23 @@ async function ask(apiKey: string, model: string, images: string[], mediaType: s
     }),
   });
   if (!res.ok) {
-    console.error("anthropic error", model, res.status, await res.text());
-    return { input: null, error: res.status };
+    const text = await res.text();
+    console.error("anthropic error", model, res.status, text);
+    return { input: null, error: res.status, detail: text.slice(0, 800) };
   }
   const data = await res.json();
   const use = (data.content ?? []).find((c: any) => c.type === "tool_use");
   if (!use) console.error("no tool_use", model, JSON.stringify(data).slice(0, 1500));
-  return { input: use?.input ?? null, usage: data.usage };
+  return { input: fixArrays(use?.input ?? null), usage: data.usage, stop: data.stop_reason };
+}
+
+// AIがたまに配列を文字列（"[...]"）で返すので、配列に直す
+function fixArrays(input: any) {
+  if (!input || typeof input !== "object") return input;
+  for (const k of ["items"]) {
+    if (typeof input[k] === "string") { try { const v = JSON.parse(input[k]); if (Array.isArray(v)) input[k] = v; } catch { /* そのまま */ } }
+  }
+  return input;
 }
 
 // 読み取れたと言えるか（ラベルなら銘柄名、メニューなら1件以上）
@@ -184,21 +211,28 @@ Deno.serve(async (req) => {
   if (!["image/jpeg", "image/png", "image/webp"].includes(mediaType)) return json({ error: "画像形式が対応外です" }, 400);
 
   // まず安いモデルで読む
+  const attempts: any[] = [];
   const fast = await setting("sake-wine-log", "label_model", DEFAULT_MODEL);
-  let r = await ask(apiKey, fast, images, mediaType, mode);
+  let r: any = await ask(apiKey, fast, images, mediaType, mode);
+  attempts.push({ model: fast, ok: good(mode, r.input), stop: r.stop, error: r.error, detail: r.detail, input: r.input && JSON.stringify(r.input).slice(0, 600) });
   let used = fast;
   // 読めなかったときだけ、賢いモデルでもう一度
   if (!good(mode, r.input)) {
     const smart = await setting("sake-wine-log", "label_retry_model", DEFAULT_RETRY_MODEL);
     if (smart !== fast) {
-      const r2 = await ask(apiKey, smart, images, mediaType, mode);
+      const r2: any = await ask(apiKey, smart, images, mediaType, mode);
+      attempts.push({ model: smart, ok: good(mode, r2.input), stop: r2.stop, error: r2.error, detail: r2.detail, input: r2.input && JSON.stringify(r2.input).slice(0, 600) });
       if (r2.input && (good(mode, r2.input) || !r.input)) { r = r2; used = smart; }
     }
+  }
+  const ok = good(mode, r.input);
+  if (!ok || attempts.length > 1) {
+    await writeLog({ fn: "read-label", mode, model: used, ok, error: ok ? null : (r.error ? `api ${r.error}` : "not good"), detail: { attempts, images: images.length, sizes: images.map((x) => x.length) } });
   }
   if (!r.input) return json({ error: r.error ? `AIの呼び出しに失敗しました（${r.error}）` : "読み取れませんでした" }, 502);
 
   const result = r.input;
-  if (!good(mode, result)) result.error = mode === "menu" ? "メニューが見つかりませんでした" : "ラベルを読み取れませんでした";
+  if (!ok) result.error = mode === "menu" ? "メニューが見つかりませんでした" : "ラベルを読み取れませんでした";
   delete result.found;
   return json({ result, model: used, usage: r.usage });
 });
